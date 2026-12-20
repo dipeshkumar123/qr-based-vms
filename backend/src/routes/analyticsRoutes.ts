@@ -1,5 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
-import { listRecentEvents, recordEvent } from "../services/analyticsService.js";
+import { getIngestHealth, listRecentEvents, recordEvent } from "../services/analyticsService.js";
 import { z } from "zod";
 import axios from "axios";
 import { requireAdmin } from "../middleware/requireAdmin.js";
@@ -11,18 +11,21 @@ const router = Router();
 const ANALYTICS_URL = servicesConfig.analyticsUrl;
 const ANALYTICS_TIMEOUT_MS = 30_000;
 
+function analyticsHeaders(): Record<string, string> {
+  return servicesConfig.serviceApiKey
+    ? { "x-service-key": servicesConfig.serviceApiKey }
+    : {};
+}
+
 /**
  * Internal service auth middleware.
  * Accepts either admin auth (requireAdmin) OR the service-to-service key.
- * This allows the biometric service to POST events without admin credentials.
  */
 function requireAdminOrServiceKey(req: Request, res: Response, next: NextFunction): void {
-  // Check service key first (for service-to-service calls)
   const serviceKey = req.headers["x-service-key"] as string | undefined;
   if (serviceKey && servicesConfig.serviceApiKey && safeCompare(serviceKey, servicesConfig.serviceApiKey)) {
     return next();
   }
-  // Fall through to standard admin auth
   requireAdmin(req, res, next);
 }
 
@@ -40,6 +43,11 @@ router.post("/events", requireAdminOrServiceKey, asyncHandler(async (req: Reques
   }
   await recordEvent(name.trim(), payload);
   res.json({ ok: true });
+}));
+
+// GET /api/analytics/events/ingest-health
+router.get("/events/ingest-health", requireAdmin, asyncHandler(async (_req: Request, res: Response) => {
+  res.json({ health: getIngestHealth() });
 }));
 
 // GET /api/analytics/events?limit=100
@@ -62,6 +70,7 @@ router.get("/report", requireAdmin, asyncHandler(async (req: Request, res: Respo
   const { days } = reportQuery.parse(req.query);
   const response = await axios.get(`${ANALYTICS_URL}/analytics`, {
     params: { days: days ?? 30 },
+    headers: analyticsHeaders(),
     timeout: ANALYTICS_TIMEOUT_MS,
   });
   res.json(response.data);
@@ -75,6 +84,7 @@ router.get("/peak-hours", requireAdmin, asyncHandler(async (req: Request, res: R
   const { days } = reportQuery.parse(req.query);
   const response = await axios.get(`${ANALYTICS_URL}/analytics/peak-hours`, {
     params: { days: days ?? 30 },
+    headers: analyticsHeaders(),
     timeout: ANALYTICS_TIMEOUT_MS,
   });
   res.json(response.data);
@@ -93,6 +103,7 @@ router.get("/frequent-visitors", requireAdmin, asyncHandler(async (req: Request,
   const { limit, min_visits } = frequentQuery.parse(req.query);
   const response = await axios.get(`${ANALYTICS_URL}/analytics/frequent-visitors`, {
     params: { limit: limit ?? 10, min_visits: min_visits ?? 2 },
+    headers: analyticsHeaders(),
     timeout: ANALYTICS_TIMEOUT_MS,
   });
   res.json(response.data);
@@ -110,6 +121,7 @@ router.get("/suspicious-activity", requireAdmin, asyncHandler(async (req: Reques
   const { threshold } = suspiciousQuery.parse(req.query);
   const response = await axios.get(`${ANALYTICS_URL}/analytics/suspicious-activity`, {
     params: { threshold: threshold ?? 0.05 },
+    headers: analyticsHeaders(),
     timeout: ANALYTICS_TIMEOUT_MS,
   });
   res.json(response.data);
@@ -123,6 +135,7 @@ router.get("/trends", requireAdmin, asyncHandler(async (req: Request, res: Respo
   const { days } = reportQuery.parse(req.query);
   const response = await axios.get(`${ANALYTICS_URL}/analytics/trends`, {
     params: { days: days ?? 30 },
+    headers: analyticsHeaders(),
     timeout: ANALYTICS_TIMEOUT_MS,
   });
   res.json(response.data);
@@ -143,6 +156,7 @@ router.get("/status-distribution", requireAdmin, asyncHandler(async (_req: Reque
   for (const endpoint of endpoints) {
     try {
       const response = await axios.get(endpoint, {
+        headers: analyticsHeaders(),
         timeout: ANALYTICS_TIMEOUT_MS,
       });
 

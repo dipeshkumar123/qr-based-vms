@@ -30,6 +30,27 @@ let memoryFallbackCount = 0;
 let memoryFlushRecovered = 0;
 let breakerOpen = false;
 
+async function flushMemoryEvents(): Promise<void> {
+  let flushed = 0;
+  while (memoryEvents.length > 0) {
+    const event = memoryEvents[0];
+    try {
+      await pool.query(
+        `INSERT INTO analytics_events (name, payload, created_at) VALUES ($1, $2::jsonb, $3)`,
+        [event.name, event.payload != null ? JSON.stringify(event.payload) : null, event.createdAt]
+      );
+      memoryEvents.shift();
+      flushed += 1;
+    } catch {
+      break;
+    }
+  }
+  memoryBufferedEvents = memoryEvents.length;
+  if (flushed > 0) {
+    memoryFlushRecovered += flushed;
+  }
+}
+
 export async function recordEvent(name: string, payload: any): Promise<void> {
   // Warn on unknown event names (but still record them)
   if (!KNOWN_EVENTS.has(name)) {
@@ -38,16 +59,19 @@ export async function recordEvent(name: string, payload: any): Promise<void> {
 
   const createdAt = new Date().toISOString();
   try {
-    // Pass payload directly as JSONB (no need to JSON.stringify for JSONB columns)
     await pool.query(
       `INSERT INTO analytics_events (name, payload, created_at) VALUES ($1, $2::jsonb, NOW())`,
       [name, payload != null ? JSON.stringify(payload) : null]
     );
     consecutiveDbFailures = 0;
-    memoryFlushRecovered++;
+    breakerOpen = false;
+    if (memoryEvents.length > 0) {
+      await flushMemoryEvents();
+    }
   } catch (e: any) {
     consecutiveDbFailures++;
     dbInsertFailures++;
+    breakerOpen = consecutiveDbFailures >= 5;
     // Fallback to memory store (likely table absent); keep bounded size
     logger.warn({ err: e, eventName: name }, "Analytics DB insert failed, falling back to memory store");
     memoryEvents.push({ name, payload, createdAt });
@@ -55,9 +79,7 @@ export async function recordEvent(name: string, payload: any): Promise<void> {
       memoryEvents.shift();
       memoryFallbackCount++;
     }
-    if (memoryEvents.length > 0) {
-      memoryBufferedEvents = memoryEvents.length;
-    }
+    memoryBufferedEvents = memoryEvents.length;
   }
 }
 
@@ -67,7 +89,9 @@ export async function listRecentEvents(limit = 100): Promise<{ name: string; pay
       `SELECT name, payload, created_at as "createdAt" FROM analytics_events ORDER BY created_at DESC LIMIT $1`,
       [limit]
     );
-    return result.rows.map(r => ({ name: r.name, payload: r.payload, createdAt: r.createdAt }));
+    const dbEvents = result.rows.map(r => ({ name: r.name, payload: r.payload, createdAt: r.createdAt }));
+    const pending = memoryEvents.slice(-limit).reverse();
+    return [...pending, ...dbEvents].slice(0, limit);
   } catch {
     return memoryEvents.slice(-limit).reverse();
   }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   LineChart,
   Line,
@@ -20,21 +20,17 @@ import { apiClient as api } from '../lib/api';
 const AnalyticsDashboard = () => {
   const [analytics, setAnalytics] = useState(null);
   const [peakHours, setPeakHours] = useState(null);
-  const [frequentVisitors, setFrequentVisitors] = useState(null);
+  const [frequentVisitors, setFrequentVisitors] = useState([]);
   const [suspiciousActivity, setSuspiciousActivity] = useState(null);
-  const [trends, setTrends] = useState(null);
-  const [statusDistribution, setStatusDistribution] = useState(null);
+  const [trends, setTrends] = useState([]);
+  const [statusDistribution, setStatusDistribution] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [partialErrors, setPartialErrors] = useState([]);
   const [days, setDays] = useState(30);
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  useEffect(() => {
-    fetchAnalytics();
-  }, [days]);
-
-  const fetchAnalytics = async () => {
+  const fetchAnalytics = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
@@ -44,33 +40,33 @@ const AnalyticsDashboard = () => {
 
       const [reportRes, peakRes, frequentRes, suspiciousRes, trendsRes, statusRes] =
         await Promise.all([
-          api.get(`/api/analytics/report?days=${days}`).catch((e) => {
+          api.get(`/api/analytics/report?days=${days}`).catch(() => {
             errors.push('Report');
-            return { data: { summary: {} } };
+            return { data: null };
           }),
-          api.get(`/api/analytics/peak-hours?days=${days}`).catch((e) => {
+          api.get(`/api/analytics/peak-hours?days=${days}`).catch(() => {
             errors.push('Peak hours');
             return { data: { forecast: {}, peak_hours: [], error: null } };
           }),
-          api.get(`/api/analytics/frequent-visitors?limit=10`).catch((e) => {
+          api.get(`/api/analytics/frequent-visitors?limit=10`).catch(() => {
             errors.push('Frequent visitors');
             return { data: { visitors: [] } };
           }),
-          api.get(`/api/analytics/suspicious-activity?threshold=0.05`).catch((e) => {
+          api.get(`/api/analytics/suspicious-activity?threshold=0.05`).catch(() => {
             errors.push('Suspicious activity');
             return { data: { suspicious_visitors: [] } };
           }),
-          api.get(`/api/analytics/trends?days=${days}`).catch((e) => {
+          api.get(`/api/analytics/trends?days=${days}`).catch(() => {
             errors.push('Trends');
             return { data: { trends: [] } };
           }),
-          api.get('/api/analytics/status-distribution').catch((e) => {
+          api.get('/api/analytics/status-distribution').catch(() => {
             errors.push('Status distribution');
             return { data: { distribution: [] } };
           }),
         ]);
 
-      setAnalytics(reportRes.data || { summary: {} });
+      setAnalytics(reportRes.data || null);
       setPeakHours(peakRes.data || { forecast: {}, peak_hours: [], error: null });
       setFrequentVisitors(frequentRes.data?.visitors || []);
       setSuspiciousActivity(suspiciousRes.data || { suspicious_visitors: [] });
@@ -84,13 +80,16 @@ const AnalyticsDashboard = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [days]);
+
+  useEffect(() => {
+    fetchAnalytics();
+  }, [fetchAnalytics]);
 
   if (loading) {
     return <LoadingSpinner />;
   }
 
-  // Prepare peak hours chart data
   const peakHoursData = peakHours?.forecast
     ? Object.entries(peakHours.forecast).map(([hour, count]) => ({
         hour: `${hour}:00`,
@@ -98,7 +97,6 @@ const AnalyticsDashboard = () => {
       }))
     : [];
 
-  // Prepare trends chart data
   const trendsData = Array.isArray(trends)
     ? trends.map((item) => ({
         date: item.date || item.day,
@@ -107,6 +105,8 @@ const AnalyticsDashboard = () => {
     : [];
 
   const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
+  const frequentFailed = partialErrors.includes('Frequent visitors');
+  const suspiciousFailed = partialErrors.includes('Suspicious activity');
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-900 to-slate-800 pt-24 pb-12 px-4 sm:px-6">
@@ -198,7 +198,7 @@ const AnalyticsDashboard = () => {
             <div className="bg-slate-800/60 backdrop-blur p-5 rounded-2xl border border-slate-700/50">
               <p className="text-slate-400 text-xs font-medium uppercase tracking-wider">Repeat Visitors</p>
               <p className="text-3xl font-extrabold text-emerald-400 mt-2 stat-number">
-                {frequentVisitors?.length ?? 0}
+                {frequentFailed ? '--' : (frequentVisitors?.length ?? 0)}
               </p>
               <p className="text-xs text-slate-500 mt-1">Frequent visitors</p>
             </div>
@@ -206,7 +206,7 @@ const AnalyticsDashboard = () => {
             <div className="bg-slate-800/60 backdrop-blur p-5 rounded-2xl border border-slate-700/50">
               <p className="text-slate-400 text-xs font-medium uppercase tracking-wider">Suspicious</p>
               <p className="text-3xl font-extrabold text-amber-400 mt-2 stat-number">
-                {suspiciousActivity?.suspicious_visitors?.length ?? 0}
+                {suspiciousFailed ? '--' : (suspiciousActivity?.suspicious_visitors?.length ?? 0)}
               </p>
               <p className="text-xs text-slate-500 mt-1">Flagged visitors</p>
             </div>
@@ -216,7 +216,7 @@ const AnalyticsDashboard = () => {
         {/* Charts Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
           {/* Status Distribution */}
-          {statusDistribution && statusDistribution.length > 0 && (
+          {statusDistribution.length > 0 && (
             <div className="bg-slate-800/60 backdrop-blur p-6 rounded-2xl border border-slate-700/50">
               <h2 className="text-xl font-bold text-white mb-4">Visitor Status Distribution</h2>
               <ResponsiveContainer width="100%" height={300}>
@@ -277,7 +277,11 @@ const AnalyticsDashboard = () => {
             ) : (
               <div className="h-80 flex items-center justify-center text-slate-400">
                 <div className="text-center">
-                  <p className="text-sm mb-2">Insufficient data to forecast peak hours</p>
+                  <p className="text-sm mb-2">
+                    {partialErrors.includes('Peak hours')
+                      ? 'Peak hours data could not be loaded'
+                      : 'Insufficient data to forecast peak hours'}
+                  </p>
                   <p className="text-xs text-slate-500">Need more visitor activity history</p>
                 </div>
               </div>
@@ -310,7 +314,11 @@ const AnalyticsDashboard = () => {
             ) : (
               <div className="h-80 flex items-center justify-center text-slate-400">
                 <div className="text-center">
-                  <p className="text-sm mb-2">No visitor trend data available</p>
+                  <p className="text-sm mb-2">
+                    {partialErrors.includes('Trends')
+                      ? 'Trend data could not be loaded'
+                      : 'No visitor trend data available'}
+                  </p>
                   <p className="text-xs text-slate-500">Trends will appear as data accumulates</p>
                 </div>
               </div>
@@ -321,7 +329,11 @@ const AnalyticsDashboard = () => {
         {/* Frequent Visitors Table */}
         <div className="bg-slate-800/60 backdrop-blur p-6 rounded-2xl border border-slate-700/50 mb-8">
           <h2 className="text-lg font-bold text-white mb-4">Frequent Visitors</h2>
-          {frequentVisitors && frequentVisitors.length > 0 ? (
+          {frequentFailed ? (
+            <div className="p-8 text-center text-red-300">
+              <p className="text-sm">Frequent visitor data could not be loaded.</p>
+            </div>
+          ) : frequentVisitors && frequentVisitors.length > 0 ? (
             <div className="overflow-x-auto">
               <table className="w-full">
                 <thead>
@@ -362,7 +374,12 @@ const AnalyticsDashboard = () => {
 
         {/* Suspicious Activity Alerts */}
         <div className="bg-slate-800/60 backdrop-blur p-6 rounded-2xl border border-slate-700/50">
-          {suspiciousActivity?.suspicious_visitors && suspiciousActivity.suspicious_visitors.length > 0 ? (
+          {suspiciousFailed ? (
+            <div className="text-center py-8 text-red-300">
+              <p className="font-medium mb-2">Suspicious activity data could not be loaded</p>
+              <p className="text-slate-400 text-sm">Check the analytics service and try again.</p>
+            </div>
+          ) : suspiciousActivity?.suspicious_visitors && suspiciousActivity.suspicious_visitors.length > 0 ? (
             <>
               <h2 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
                 <span className="w-2.5 h-2.5 bg-amber-500 rounded-full animate-pulse"></span>

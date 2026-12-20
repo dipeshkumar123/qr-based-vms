@@ -14,7 +14,7 @@ function escapeHtml(unsafe: string): string {
 }
 
 // Initialize services
-let emailTransporter: nodemailer.Transporter | null = null;
+let emailTransporter: ReturnType<typeof nodemailer.createTransport> | null = null;
 let smsClient: twilio.Twilio | null = null;
 
 // Initialize email transporter

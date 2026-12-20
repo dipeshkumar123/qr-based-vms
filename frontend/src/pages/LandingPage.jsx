@@ -46,7 +46,7 @@ const featureIconColors = [
 ];
 
 const features = [
-  { icon: icons.shield,   title: "Enhanced Security",     description: "Identity verification and tamper-proof blockchain-based audit trails" },
+  { icon: icons.shield,   title: "Enhanced Security",     description: "Identity verification and tamper-evident hash-chain audit trails" },
   { icon: icons.qrCode,   title: "Contactless Check-in",  description: "QR code based seamless entry for visitors with instant notifications" },
   { icon: icons.chart,     title: "Real-time Analytics",   description: "AI-powered insights and visitor pattern analysis for better decisions" },
   { icon: icons.bolt,      title: "Lightning Fast",        description: "Instant registration and check-in process saves time and improves flow" },
@@ -55,15 +55,15 @@ const features = [
 ];
 
 const stats = [
-  { value: "99.9%", label: "Uptime" },
-  { value: "<3s",   label: "Check-in Time" },
-  { value: "256-bit", label: "Encryption" },
-  { value: "24/7",  label: "Monitoring" },
+  { value: "<3s",    label: "Check-in Time" },
+  { value: "SHA-256", label: "Audit Trail" },
+  { value: "QR",     label: "Contactless Entry" },
+  { value: "AI",     label: "Analytics" },
 ];
 
 const steps = [
   { step: "1", title: "Register Online",   desc: "Fill out a simple form with your contact details and purpose of visit" },
-  { step: "2", title: "Receive QR Code",   desc: "Get a unique QR code via email instantly after registration" },
+  { step: "2", title: "Receive QR Code",   desc: "Get your unique QR code on screen instantly after registration" },
   { step: "3", title: "Scan & Check In",   desc: "Present your QR code at entry for contactless, instant verification" },
   { step: "4", title: "Track & Monitor",   desc: "Admins receive real-time notifications, analytics and audit trails" },
 ];

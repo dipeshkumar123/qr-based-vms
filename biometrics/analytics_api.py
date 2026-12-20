@@ -8,6 +8,7 @@ Sync handlers let FastAPI offload blocking I/O to a thread pool automatically.
 
 import os
 import logging
+import hmac
 
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,15 +22,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("analytics-api")
 
-# Service-to-service auth (optional, same key as backend)
+# Service-to-service auth (same key as backend SERVICE_API_KEY)
 SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 
 app = FastAPI(title="II-VMS Analytics Service", version="2.0.0")
 
-# CORS
+# CORS (the backend calls this service server-to-server, so keep this narrow)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -38,7 +39,9 @@ app.add_middleware(
 
 def verify_key(x_service_key: Optional[str] = None):
     """Verify service key if configured."""
-    if SERVICE_API_KEY and x_service_key != SERVICE_API_KEY:
+    if not SERVICE_API_KEY:
+        return
+    if not x_service_key or not hmac.compare_digest(x_service_key, SERVICE_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid or missing service key")
 
 

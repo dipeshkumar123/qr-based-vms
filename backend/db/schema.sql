@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS visitors (
   checked_out_at TIMESTAMPTZ,
   biometric_verified BOOLEAN NOT NULL DEFAULT FALSE,
   biometric_verified_at TIMESTAMPTZ,
+  deleted_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -36,10 +37,12 @@ CREATE TRIGGER update_visitors_updated_at
   FOR EACH ROW
   EXECUTE FUNCTION update_updated_at_column();
 
--- Audit ledger uses RESTRICT to preserve audit trail on visitor delete
+-- Audit ledger uses RESTRICT to preserve the audit trail. Visitors are soft-deleted.
 CREATE TABLE IF NOT EXISTS audit_ledger (
   id SERIAL PRIMARY KEY,
   visitor_id INTEGER NOT NULL REFERENCES visitors(id) ON DELETE RESTRICT,
+  event TEXT,
+  payload TEXT,
   hash TEXT NOT NULL,
   prev_hash TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -69,11 +72,15 @@ CREATE TABLE IF NOT EXISTS verification_logs (
 CREATE INDEX IF NOT EXISTS idx_visitors_status ON visitors(status);
 CREATE INDEX IF NOT EXISTS idx_visitors_created_at ON visitors(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_visitors_email ON visitors(email);
+CREATE INDEX IF NOT EXISTS idx_visitors_deleted_at ON visitors(deleted_at);
 CREATE INDEX IF NOT EXISTS idx_audit_ledger_visitor ON audit_ledger(visitor_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_analytics_events_name ON analytics_events(name);
 CREATE INDEX IF NOT EXISTS idx_analytics_events_created ON analytics_events(created_at DESC);
 -- Functional index for efficient visitor_id extraction from JSONB payload
 CREATE INDEX IF NOT EXISTS idx_analytics_events_visitor_id
-  ON analytics_events (((payload->>'visitor_id')::int))
+  ON analytics_events (
+    (CASE WHEN payload->>'visitor_id' ~ '^[0-9]+$'
+          THEN (payload->>'visitor_id')::int END)
+  )
   WHERE payload->>'visitor_id' IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_verification_logs_visitor ON verification_logs(visitor_id, created_at DESC);

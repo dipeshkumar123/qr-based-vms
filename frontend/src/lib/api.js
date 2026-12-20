@@ -68,10 +68,8 @@ apiClient.interceptors.response.use(
  */
 export async function uploadImageFile(file) {
   const formData = new FormData();
-  formData.append('photo', file);
-  const response = await apiClient.post('/uploads', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' },
-  });
+  formData.append('image', file);
+  const response = await apiClient.post('/uploads', formData);
   return response.data;
 }
 

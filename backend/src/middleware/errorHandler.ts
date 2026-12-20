@@ -1,10 +1,32 @@
 import { NextFunction, Request, Response } from "express";
+import multer from "multer";
 import { ZodError } from "zod";
 import { HttpError } from "../utils/httpError.js";
 import { logger } from "../utils/logger.js";
 
-export function errorHandler(error: unknown, req: Request, res: Response, _next: NextFunction) {
+export function errorHandler(error: unknown, req: Request, res: Response, next: NextFunction) {
   const requestId = (req as any).id as string | undefined;
+
+  if (res.headersSent) {
+    return next(error as Error);
+  }
+
+  if (error instanceof multer.MulterError) {
+    const message = error.code === "LIMIT_FILE_SIZE"
+      ? "File too large. Maximum size is 5 MB."
+      : `Upload error: ${error.message}`;
+    return res.status(400).json({
+      message,
+      ...(requestId && { requestId }),
+    });
+  }
+
+  if (error instanceof Error && error.message === "Only image files are allowed") {
+    return res.status(400).json({
+      message: error.message,
+      ...(requestId && { requestId }),
+    });
+  }
 
   if (error instanceof HttpError) {
     return res.status(error.status).json({

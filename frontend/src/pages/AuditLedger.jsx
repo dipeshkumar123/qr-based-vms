@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { useAuthStore } from '../store/authStore';
@@ -10,25 +10,12 @@ export default function AuditLedger() {
   const [ledger, setLedger] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [limit, setLimit] = useState(50);
+  const [limit] = useState(50);
   const [loading, setLoading] = useState(true);
   const [verificationResult, setVerificationResult] = useState(null);
   const [verifying, setVerifying] = useState(false);
 
-  useEffect(() => {
-    if (!isAdmin) {
-      navigate('/admin/login');
-      return;
-    }
-    fetchLedger();
-    verifyLedger();
-  }, [isAdmin, navigate]);
-
-  useEffect(() => {
-    fetchLedger();
-  }, [page, limit]);
-
-  const fetchLedger = async () => {
+  const fetchLedger = useCallback(async () => {
     try {
       setLoading(true);
       const response = await apiClient.get('/api/ledger', {
@@ -45,9 +32,9 @@ export default function AuditLedger() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [page, limit, logout, navigate]);
 
-  const verifyLedger = async () => {
+  const verifyLedger = useCallback(async () => {
     try {
       setVerifying(true);
       const response = await apiClient.get('/api/ledger/verify');
@@ -56,14 +43,27 @@ export default function AuditLedger() {
       console.error('Failed to verify ledger:', error);
       setVerificationResult({
         ok: false,
-        issues: [{ visitorId: -1, index: -1, message: error.message }]
+        issues: [{ visitorId: -1, index: -1, message: error.response?.data?.message || error.message }]
       });
     } finally {
       setVerifying(false);
     }
-  };
+  }, []);
 
-  const totalPages = Math.ceil(total / limit);
+  useEffect(() => {
+    if (!isAdmin) {
+      navigate('/admin/login');
+      return;
+    }
+    verifyLedger();
+  }, [isAdmin, navigate, verifyLedger]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    fetchLedger();
+  }, [isAdmin, fetchLedger]);
+
+  const totalPages = Math.max(1, Math.ceil(total / limit));
 
   if (!isAdmin) return null;
 
@@ -189,6 +189,7 @@ export default function AuditLedger() {
                       <thead>
                         <tr className="bg-gray-50/80">
                           <th className="px-4 py-3 text-left font-semibold text-xs uppercase tracking-wider text-gray-500">Visitor ID</th>
+                          <th className="px-4 py-3 text-left font-semibold text-xs uppercase tracking-wider text-gray-500">Event</th>
                           <th className="px-4 py-3 text-left font-semibold text-xs uppercase tracking-wider text-gray-500">Hash (SHA-256)</th>
                           <th className="px-4 py-3 text-left font-semibold text-xs uppercase tracking-wider text-gray-500">Timestamp</th>
                         </tr>
@@ -204,6 +205,9 @@ export default function AuditLedger() {
                           >
                             <td className="px-4 py-3 text-gray-900 font-semibold text-sm">
                               #{entry.visitorId}
+                            </td>
+                            <td className="px-4 py-3 text-gray-700 text-sm capitalize">
+                              {(entry.event || 'legacy').replace('_', ' ')}
                             </td>
                             <td className="px-4 py-3">
                               <code className="text-xs font-mono bg-gray-100 text-gray-600 px-2 py-1 rounded-lg break-all">

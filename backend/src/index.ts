@@ -11,7 +11,9 @@ import path from "path";
 const pinoHttp = (pinoHttpModule as any).default || pinoHttpModule;
 import { randomUUID } from "crypto";
 import { ensureDatabaseConnection, pool } from "./db/pool.js";
+import { runMigration } from "./db/migrate.js";
 import { errorHandler } from "./middleware/errorHandler.js";
+import { requireAdmin } from "./middleware/requireAdmin.js";
 import visitorRoutes from "./routes/visitorRoutes.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import analyticsRoutes from "./routes/analyticsRoutes.js";
@@ -19,11 +21,20 @@ import adminRoutes from "./routes/adminRoutes.js";
 import biometricRoutes from "./routes/biometricRoutes.js";
 import uploadRoutes from "./routes/uploadRoutes.js";
 import { logger } from "./utils/logger.js";
+import { asyncHandler } from "./utils/asyncHandler.js";
 import { serverConfig, authConfig } from "./config.js";
+import {
+  startAnalyticsReliabilityMonitor,
+  stopAnalyticsReliabilityMonitor,
+} from "./services/analyticsAlertService.js";
 import type { IncomingMessage } from "http";
 
 async function bootstrap() {
   const app = express();
+
+  // Render/Vercel terminate TLS in front of the app. Trust one proxy hop so
+  // rate limits use the real client IP and req.protocol reports https.
+  app.set("trust proxy", 1);
 
   // ── Request ID & structured logging ──────────────────────────────
   app.use(
@@ -43,19 +54,21 @@ async function bootstrap() {
     })
   );
 
-  // ── Security & parsing ───────────────────────────────────────────
+  // ── Security ─────────────────────────────────────────────────────
   app.use(
     cors({
       origin: serverConfig.corsOrigin,
       credentials: true,
     })
   );
-  app.use(helmet());
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: "cross-origin" },
+    })
+  );
   app.use(cookieParser());
-  app.use(express.json({ limit: "10mb" }));
-  app.use(express.urlencoded({ extended: true, limit: "2mb" }));
 
-  // ── Rate limiting ────────────────────────────────────────────────
+  // ── Rate limiting (before body parsing) ──────────────────────────
   const apiLimiter = rateLimit({
     windowMs: 60_000,
     max: 300,
@@ -92,6 +105,11 @@ async function bootstrap() {
   });
   app.use("/api/admin/login", loginLimiter);
 
+  // ── Body parsing ─────────────────────────────────────────────────
+  // 20 MB covers a 15 MB base64 face photo plus JSON overhead.
+  app.use(express.json({ limit: "20mb" }));
+  app.use(express.urlencoded({ extended: true, limit: "2mb" }));
+
   if (!serverConfig.isProd && !authConfig.adminApiKey) {
     logger.warn("ADMIN_API_KEY is not set; admin endpoints will be disabled.");
   }
@@ -110,96 +128,19 @@ async function bootstrap() {
     }
   });
 
-  // ── Diagnostic endpoint ───────────────────────────────────────────────
-  app.get("/db-check", async (_req, res) => {
-    try {
-      const tables = await pool.query(
-        `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`
-      );
-      const visitorsCols = await pool.query(
-        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'visitors'`
-      );
-      const auditCols = await pool.query(
-        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'audit_ledger'`
-      );
-      res.json({
-        tables: tables.rows.map((r: any) => r.tablename),
-        visitorsColumns: visitorsCols.rows.map((r: any) => r.column_name),
-        auditColumns: auditCols.rows.map((r: any) => r.column_name),
-      });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
-  });
-
-  // ── Fix database schema (drop columns that should not exist) ─────────
-  app.get("/fix-db", async (_req, res) => {
-    try {
-      await pool.query(`ALTER TABLE audit_ledger DROP COLUMN IF EXISTS action;`);
-      await pool.query(`ALTER TABLE audit_ledger DROP COLUMN IF EXISTS details;`);
-      res.json({ message: "Database schema fixed" });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
-  });
-
-  // ── Migration endpoint (for Render free tier - no shell access) ───────
-  app.get("/migrate", async (_req, res) => {
-    try {
-      // Fixup: drop columns that were mistakenly added by earlier migration
-      const auditCols = await pool.query(
-        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'audit_ledger'`
-      );
-      const colNames = auditCols.rows.map((r: any) => r.column_name);
-      if (!colNames.includes('hash')) {
-        await pool.query(`ALTER TABLE audit_ledger ADD COLUMN IF NOT EXISTS hash TEXT;`);
-      }
-      if (colNames.includes('action')) {
-        await pool.query(`ALTER TABLE audit_ledger DROP COLUMN IF EXISTS action;`);
-      }
-      if (colNames.includes('details')) {
-        await pool.query(`ALTER TABLE audit_ledger DROP COLUMN IF EXISTS details;`);
-      }
-
-      // Create tables if missing
-      await pool.query(`CREATE TABLE IF NOT EXISTS visitors (
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        phone TEXT NOT NULL,
-        purpose TEXT,
-        status TEXT NOT NULL DEFAULT 'registered',
-        qr_token UUID NOT NULL,
-        checked_in_at TIMESTAMPTZ,
-        checked_out_at TIMESTAMPTZ,
-        biometric_verified BOOLEAN NOT NULL DEFAULT FALSE,
-        biometric_verified_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );`);
-      await pool.query(`CREATE TABLE IF NOT EXISTS audit_ledger (
-        id SERIAL PRIMARY KEY,
-        visitor_id INTEGER NOT NULL REFERENCES visitors(id) ON DELETE RESTRICT,
-        hash TEXT NOT NULL,
-        prev_hash TEXT,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );`);
-      await pool.query(`CREATE TABLE IF NOT EXISTS analytics_events (
-        id SERIAL PRIMARY KEY,
-        name TEXT NOT NULL,
-        payload JSONB,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );`);
+  // ── Database migration (admin only) ──────────────────────────────
+  app.post(
+    "/migrate",
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      await runMigration();
       res.json({ message: "Migration completed successfully" });
-    } catch (error: any) {
-      logger.error({ err: error }, "Migration failed");
-      res.status(500).json({ message: "Migration failed", error: error.message });
-    }
-  });
+    })
+  );
 
-  // ── Static file serving for uploads ──────────────────────────────
+  // ── Static file serving for uploads (admin only) ─────────────────
   const uploadDir = path.resolve(serverConfig.uploadDir);
-  app.use("/uploads", express.static(uploadDir));
+  app.use("/uploads", requireAdmin, express.static(uploadDir));
 
   // ── API routes ───────────────────────────────────────────────────
   app.use("/api/admin", adminRoutes);
@@ -224,9 +165,12 @@ async function bootstrap() {
     logger.info(`II-VMS backend running on port ${serverConfig.port} (${serverConfig.nodeEnv})`);
   });
 
+  startAnalyticsReliabilityMonitor();
+
   // ── Graceful shutdown ────────────────────────────────────────────
   const shutdown = async (signal: string) => {
     logger.info(`${signal} received, shutting down gracefully...`);
+    stopAnalyticsReliabilityMonitor();
 
     // Stop accepting new connections
     await new Promise<void>((resolve, reject) => {

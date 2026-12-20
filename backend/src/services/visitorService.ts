@@ -4,18 +4,20 @@ import { CreateVisitorPayload, Visitor } from "../types/visitor.js";
 import { v4 as uuidv4 } from "uuid";
 import { HttpError } from "../utils/httpError.js";
 import { notifyVisitorArrival } from "./notificationService.js";
+import { recordEvent } from "./analyticsService.js";
 import { logger } from "../utils/logger.js";
 
 type LedgerEvent = "created" | "checked_in" | "checked_out" | "deleted" | "updated";
 
 // Shared column list to avoid repetition
-const VISITOR_COLUMNS = `id, name, email, phone, purpose, status, qr_token as "qrToken", 
+const VISITOR_COLUMNS = `id, name, email, phone, purpose, status, qr_token as "qrToken",
             checked_in_at as "checkedInAt", checked_out_at as "checkedOutAt",
             created_at as "createdAt", updated_at as "updatedAt"`;
 
 export interface LedgerEntry {
-  hash: string;
   visitorId: number;
+  event: string | null;
+  hash: string;
   createdAt: string;
 }
 
@@ -52,6 +54,11 @@ export async function createVisitor(payload: CreateVisitorPayload): Promise<Visi
       logger.error({ err: error }, "Failed to send arrival notification");
     });
 
+    await recordEvent("visitor_registered", {
+      visitor_id: visitor.id,
+      email: visitor.email,
+    });
+
     return visitor;
   } catch (error) {
     await client.query("ROLLBACK");
@@ -63,7 +70,7 @@ export async function createVisitor(payload: CreateVisitorPayload): Promise<Visi
 
 export async function findVisitorById(id: number): Promise<Visitor | null> {
   const result = await pool.query(
-    `SELECT ${VISITOR_COLUMNS} FROM visitors WHERE id = $1`,
+    `SELECT ${VISITOR_COLUMNS} FROM visitors WHERE id = $1 AND deleted_at IS NULL`,
     [id]
   );
   return (result.rows[0] as Visitor) ?? null;
@@ -104,17 +111,29 @@ export async function updateVisitor(id: number, payload: UpdateVisitorPayload): 
   setClauses.push("updated_at = NOW()");
   params.push(id);
 
-  const result = await pool.query(
-    `UPDATE visitors SET ${setClauses.join(", ")} WHERE id = $${params.length}
-     RETURNING ${VISITOR_COLUMNS}`,
-    params
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE visitors SET ${setClauses.join(", ")}
+       WHERE id = $${params.length} AND deleted_at IS NULL
+       RETURNING ${VISITOR_COLUMNS}`,
+      params
+    );
 
-  const visitor = (result.rows[0] as Visitor) ?? null;
-  if (visitor) {
-    await recordLedgerEntry(visitor, "updated");
+    const visitor = (result.rows[0] as Visitor) ?? null;
+    if (visitor) {
+      await recordLedgerEntryWithClient(client, visitor, "updated");
+    }
+
+    await client.query("COMMIT");
+    return visitor;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-  return visitor;
 }
 
 export interface ListVisitorsOptions {
@@ -128,9 +147,33 @@ export async function listVisitors(options: ListVisitorsOptions = {}): Promise<{
   const page = Math.max(1, options.page ?? 1);
   const limit = Math.min(100, Math.max(1, options.limit ?? 20));
   const offset = (page - 1) * limit;
+
+  const visitorColsRes = await pool.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'visitors'`
+  );
+  const visitorCols = new Set(visitorColsRes.rows.map((r) => r.column_name));
+  const hasBiometricVerifiedCol = visitorCols.has("biometric_verified");
+  const hasBiometricVerifiedAtCol = visitorCols.has("biometric_verified_at");
+  const hasDeletedAtCol = visitorCols.has("deleted_at");
+
+  // Older databases may have verification_logs with different column names.
+  const verificationColsRes = await pool.query<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'verification_logs'`
+  );
+  const verificationCols = new Set(verificationColsRes.rows.map((r) => r.column_name));
+
   const where: string[] = [];
   const params: any[] = [];
 
+  if (hasDeletedAtCol) {
+    where.push("deleted_at IS NULL");
+  }
   if (options.status && options.status !== "all") {
     params.push(options.status);
     where.push(`status = $${params.length}`);
@@ -141,25 +184,6 @@ export async function listVisitors(options: ListVisitorsOptions = {}): Promise<{
     where.push(`(LOWER(name) LIKE $${params.length - 2} OR LOWER(email) LIKE $${params.length - 1} OR phone LIKE $${params.length})`);
   }
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-
-  const visitorColsRes = await pool.query<{ column_name: string }>(
-    `SELECT column_name
-     FROM information_schema.columns
-     WHERE table_schema = 'public'
-       AND table_name = 'visitors'`
-  );
-  const visitorCols = new Set(visitorColsRes.rows.map((r) => r.column_name));
-  const hasBiometricVerifiedCol = visitorCols.has('biometric_verified');
-  const hasBiometricVerifiedAtCol = visitorCols.has('biometric_verified_at');
-
-  // Older databases may have verification_logs with different column names.
-  const verificationColsRes = await pool.query<{ column_name: string }>(
-    `SELECT column_name
-     FROM information_schema.columns
-     WHERE table_schema = 'public'
-       AND table_name = 'verification_logs'`
-  );
-  const verificationCols = new Set(verificationColsRes.rows.map((r) => r.column_name));
 
   let biometricVerifiedSql = hasBiometricVerifiedCol
     ? `COALESCE(visitors.biometric_verified, false) as "biometricVerified"`
@@ -174,12 +198,12 @@ export async function listVisitors(options: ListVisitorsOptions = {}): Promise<{
     ? `visitors.biometric_verified_at as "biometricVerifiedAt"`
     : `NULL::timestamptz as "biometricVerifiedAt"`;
   const visitorCol = verificationCols.has("visitor_id")
-    ? 'vl.visitor_id'
+    ? "vl.visitor_id"
     : verificationCols.has("visitorId")
     ? 'vl."visitorId"'
     : null;
   const matchCol = verificationCols.has("is_match")
-    ? 'vl.is_match'
+    ? "vl.is_match"
     : verificationCols.has("isMatch")
     ? 'vl."isMatch"'
     : null;
@@ -202,7 +226,7 @@ export async function listVisitors(options: ListVisitorsOptions = {}): Promise<{
   }
 
   const countSql = `SELECT COUNT(*)::int as total FROM visitors ${whereSql}`;
-  const listSql = `SELECT id, name, email, phone, purpose, status, qr_token as "qrToken", 
+  const listSql = `SELECT id, name, email, phone, purpose, status, qr_token as "qrToken",
             checked_in_at as "checkedInAt", checked_out_at as "checkedOutAt",
             created_at as "createdAt", updated_at as "updatedAt",
             ${biometricVerifiedAtSql},
@@ -228,7 +252,7 @@ export async function listVisitors(options: ListVisitorsOptions = {}): Promise<{
 
 export async function findVisitorByQrToken(qrToken: string): Promise<Visitor | null> {
   const result = await pool.query(
-    `SELECT ${VISITOR_COLUMNS} FROM visitors WHERE qr_token = $1`,
+    `SELECT ${VISITOR_COLUMNS} FROM visitors WHERE qr_token = $1 AND deleted_at IS NULL`,
     [qrToken]
   );
 
@@ -236,110 +260,139 @@ export async function findVisitorByQrToken(qrToken: string): Promise<Visitor | n
 }
 
 export async function checkInVisitor(qrToken: string): Promise<Visitor | null> {
-  // First check if visitor exists and their current status
-  const checkResult = await pool.query(
-    `SELECT id, name, email, phone, purpose, status, qr_token as "qrToken", 
-            checked_in_at as "checkedInAt", checked_out_at as "checkedOutAt",
-            created_at as "createdAt", updated_at as "updatedAt"
-     FROM visitors
-     WHERE qr_token = $1`,
-    [qrToken]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
 
-  const existingVisitor = checkResult.rows[0] as Visitor;
-  
-  if (!existingVisitor) {
-    return null;
+    const checkResult = await client.query(
+      `SELECT ${VISITOR_COLUMNS}
+       FROM visitors
+       WHERE qr_token = $1 AND deleted_at IS NULL
+       FOR UPDATE`,
+      [qrToken]
+    );
+
+    const existingVisitor = checkResult.rows[0] as Visitor | undefined;
+    if (!existingVisitor) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    if (existingVisitor.status === "checked_in") {
+      throw new HttpError(409, "Visitor is already checked in.");
+    }
+    if (existingVisitor.status === "checked_out") {
+      throw new HttpError(409, "This visit is already completed. Please register a new visit.");
+    }
+
+    const result = await client.query(
+      `UPDATE visitors
+       SET status = 'checked_in', checked_in_at = NOW(), updated_at = NOW()
+       WHERE id = $1
+       RETURNING ${VISITOR_COLUMNS}`,
+      [existingVisitor.id]
+    );
+
+    const visitor = result.rows[0] as Visitor;
+    await recordLedgerEntryWithClient(client, visitor, "checked_in");
+    await client.query("COMMIT");
+
+    await recordEvent("visitor_check_in", { visitor_id: visitor.id });
+    return visitor;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-
-  // If already checked in (and not checked out), throw an error
-  if (existingVisitor.status === 'checked_in') {
-    throw new HttpError(409, 'Visitor is already checked in.');
-  }
-
-  // If this visit was already checked out, block re-check-in on the same record
-  if (existingVisitor.status === 'checked_out') {
-    throw new HttpError(409, 'This visit is already completed. Please register a new visit.');
-  }
-
-  // Update status to checked_in
-  const result = await pool.query(
-    `UPDATE visitors
-     SET status = 'checked_in', checked_in_at = NOW(), updated_at = NOW()
-     WHERE qr_token = $1
-     RETURNING id, name, email, phone, purpose, status, qr_token as "qrToken", 
-               checked_in_at as "checkedInAt", checked_out_at as "checkedOutAt",
-               created_at as "createdAt", updated_at as "updatedAt"`
-  , [qrToken]);
-
-  const visitor = (result.rows[0] as Visitor) ?? null;
-  if (visitor) {
-    await recordLedgerEntry(visitor, "checked_in");
-  }
-  return visitor;
 }
 
 export async function checkOutVisitor(qrToken: string): Promise<Visitor | null> {
-  // First check if visitor exists and their current status
-  const checkResult = await pool.query(
-    `SELECT id, name, email, phone, purpose, status, qr_token as "qrToken", 
-            checked_in_at as "checkedInAt", checked_out_at as "checkedOutAt",
-            created_at as "createdAt", updated_at as "updatedAt"
-     FROM visitors
-     WHERE qr_token = $1`,
-    [qrToken]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
 
-  const existingVisitor = checkResult.rows[0] as Visitor;
-  
-  if (!existingVisitor) {
-    return null;
+    const checkResult = await client.query(
+      `SELECT ${VISITOR_COLUMNS}
+       FROM visitors
+       WHERE qr_token = $1 AND deleted_at IS NULL
+       FOR UPDATE`,
+      [qrToken]
+    );
+
+    const existingVisitor = checkResult.rows[0] as Visitor | undefined;
+    if (!existingVisitor) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    if (existingVisitor.status === "registered") {
+      throw new HttpError(409, "Visitor has not checked in yet.");
+    }
+    if (existingVisitor.status === "checked_out") {
+      throw new HttpError(409, "Visitor is already checked out.");
+    }
+
+    const result = await client.query(
+      `UPDATE visitors
+       SET status = 'checked_out', checked_out_at = NOW(), updated_at = NOW()
+       WHERE id = $1
+       RETURNING ${VISITOR_COLUMNS}`,
+      [existingVisitor.id]
+    );
+
+    const visitor = result.rows[0] as Visitor;
+    await recordLedgerEntryWithClient(client, visitor, "checked_out");
+    await client.query("COMMIT");
+
+    await recordEvent("visitor_check_out", { visitor_id: visitor.id });
+    return visitor;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-
-  // Only allow check-out if currently checked in
-  if (existingVisitor.status === 'registered') {
-    throw new HttpError(409, 'Visitor has not checked in yet.');
-  }
-
-  if (existingVisitor.status === 'checked_out') {
-    throw new HttpError(409, 'Visitor is already checked out.');
-  }
-
-  // Update status to checked_out
-  const result = await pool.query(
-    `UPDATE visitors
-     SET status = 'checked_out', checked_out_at = NOW(), updated_at = NOW()
-     WHERE qr_token = $1
-     RETURNING id, name, email, phone, purpose, status, qr_token as "qrToken", 
-               checked_in_at as "checkedInAt", checked_out_at as "checkedOutAt",
-               created_at as "createdAt", updated_at as "updatedAt"`
-  , [qrToken]);
-
-  const visitor = (result.rows[0] as Visitor) ?? null;
-  if (visitor) {
-    await recordLedgerEntry(visitor, "checked_out");
-  }
-  return visitor;
 }
 
 export async function deleteVisitor(id: number): Promise<boolean> {
-  const visitorResult = await pool.query<Visitor>(
-    `SELECT ${VISITOR_COLUMNS} FROM visitors WHERE id = $1`,
-    [id]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
 
-  const visitor = visitorResult.rows[0];
-  if (!visitor) {
-    return false;
+    const visitorResult = await client.query(
+      `SELECT ${VISITOR_COLUMNS} FROM visitors WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+      [id]
+    );
+    const visitor = visitorResult.rows[0] as Visitor | undefined;
+    if (!visitor) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+
+    // Soft delete keeps the audit ledger link intact.
+    const result = await client.query(
+      `UPDATE visitors SET deleted_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [id]
+    );
+
+    if (result.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+
+    await recordLedgerEntryWithClient(client, visitor, "deleted");
+    await client.query("COMMIT");
+
+    await recordEvent("visitor_deleted", { visitor_id: visitor.id });
+    return true;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-
-  await recordLedgerEntry(visitor, "deleted");
-
-  await pool.query(
-    `DELETE FROM visitors WHERE id = $1`,
-    [id]
-  );
-  return true;
 }
 
 export async function getLedger(page = 1, limit = 100): Promise<{ items: LedgerEntry[]; total: number; page: number; limit: number }> {
@@ -348,9 +401,9 @@ export async function getLedger(page = 1, limit = 100): Promise<{ items: LedgerE
   const [count, list] = await Promise.all([
     pool.query(`SELECT COUNT(*)::int as total FROM audit_ledger`),
     pool.query(
-      `SELECT visitor_id as "visitorId", hash, created_at as "createdAt"
+      `SELECT visitor_id as "visitorId", event, hash, created_at as "createdAt"
        FROM audit_ledger
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT $1 OFFSET $2`,
       [safeLimit, offset]
     ),
@@ -359,28 +412,42 @@ export async function getLedger(page = 1, limit = 100): Promise<{ items: LedgerE
 }
 
 export async function verifyLedgerLinks(): Promise<{ ok: boolean; issues: Array<{ visitorId: number; index: number; message: string }> }> {
-  // Verify that for each visitor, prev_hash chains to previous hash
-  // Use a window function to detect mismatches directly in SQL to avoid loading
-  // millions of rows into Node.js memory
   try {
     const res = await pool.query(
-      `SELECT visitor_id, idx, prev_hash, expected_prev
-       FROM (
-         SELECT 
-           visitor_id,
-           ROW_NUMBER() OVER (PARTITION BY visitor_id ORDER BY created_at, id) - 1 AS idx,
-           COALESCE(prev_hash, '') AS prev_hash,
-           COALESCE(LAG(hash) OVER (PARTITION BY visitor_id ORDER BY created_at, id), '') AS expected_prev
-         FROM audit_ledger
-       ) sub
-       WHERE prev_hash != expected_prev
-       LIMIT 500`
+      `SELECT visitor_id as "visitorId", event, payload, hash, prev_hash as "prevHash", created_at as "createdAt"
+       FROM audit_ledger
+       ORDER BY visitor_id, created_at, id`
     );
-    const issues = res.rows.map((row: any) => ({
-      visitorId: row.visitor_id as number,
-      index: Number(row.idx),
-      message: "prev_hash does not match previous hash",
-    }));
+
+    const issues: Array<{ visitorId: number; index: number; message: string }> = [];
+    const lastHashByVisitor = new Map<number, string>();
+    const indexByVisitor = new Map<number, number>();
+
+    for (const row of res.rows) {
+      const visitorId = Number(row.visitorId);
+      const index = indexByVisitor.get(visitorId) ?? 0;
+      const expectedPrev = lastHashByVisitor.get(visitorId) ?? "";
+      const storedPrev = row.prevHash ?? "";
+
+      if (storedPrev !== expectedPrev) {
+        issues.push({ visitorId, index, message: "prev_hash does not match previous hash" });
+      }
+
+      if (!row.payload) {
+        issues.push({ visitorId, index, message: "missing event payload; hash cannot be verified" });
+      } else {
+        const recomputed = createHash("sha256")
+          .update(JSON.stringify({ prevHash: row.prevHash ?? null, current: row.payload }))
+          .digest("hex");
+        if (recomputed !== row.hash) {
+          issues.push({ visitorId, index, message: "hash does not match stored payload" });
+        }
+      }
+
+      lastHashByVisitor.set(visitorId, row.hash);
+      indexByVisitor.set(visitorId, index + 1);
+    }
+
     return { ok: issues.length === 0, issues };
   } catch (e) {
     return { ok: false, issues: [{ visitorId: -1, index: -1, message: (e as any)?.message || "verification failed" }] };
@@ -397,34 +464,21 @@ export interface AuditReport {
 
 export async function generateAuditReport(): Promise<AuditReport> {
   try {
-    // Get total count
     const countRes = await pool.query(`SELECT COUNT(*)::int as total FROM audit_ledger`);
     const totalEntries = countRes.rows[0]?.total || 0;
-
-    // Verify chain integrity
     const chainIntegrity = await verifyLedgerLinks();
 
-    // Get suspicious visitors (those with broken chains)
-    // Use a subquery since window functions (LAG) cannot appear in HAVING clauses
-    const suspiciousRes = await pool.query(`
-      SELECT visitor_id, entry_count, tampered_count
-      FROM (
-        SELECT 
-          al.visitor_id,
-          COUNT(*)::int as entry_count,
-          SUM(CASE WHEN COALESCE(al.prev_hash,'') != COALESCE(
-            LAG(al.hash) OVER (PARTITION BY al.visitor_id ORDER BY al.created_at)
-          , '') THEN 1 ELSE 0 END)::int as tampered_count
-        FROM audit_ledger al
-        GROUP BY al.visitor_id
-      ) sub
-      WHERE tampered_count > 0
-    `);
+    const perVisitor = new Map<number, number>();
+    for (const issue of chainIntegrity.issues) {
+      if (issue.visitorId > 0) {
+        perVisitor.set(issue.visitorId, (perVisitor.get(issue.visitorId) ?? 0) + 1);
+      }
+    }
 
-    const visitorsSuspicious = suspiciousRes.rows.map(row => ({
-      visitorId: row.visitor_id as number,
-      entryCount: row.entry_count as number,
-      tamperedEntries: row.tampered_count as number,
+    const visitorsSuspicious = Array.from(perVisitor.entries()).map(([visitorId, tamperedEntries]) => ({
+      visitorId,
+      entryCount: tamperedEntries,
+      tamperedEntries,
     }));
 
     return {
@@ -462,17 +516,19 @@ export async function getVisitorStats(): Promise<{
       COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE)::int AS "todayTotal",
       COUNT(*) FILTER (WHERE status = 'checked_in' AND checked_in_at >= CURRENT_DATE)::int AS "todayCheckedIn"
     FROM visitors
+    WHERE deleted_at IS NULL
   `);
   return result.rows[0];
 }
 
 export async function exportVisitorsCsv(status?: string): Promise<string> {
   const params: any[] = [];
-  let whereSql = "";
+  const where: string[] = ["deleted_at IS NULL"];
   if (status && status !== "all") {
     params.push(status);
-    whereSql = `WHERE status = $1`;
+    where.push(`status = $${params.length}`);
   }
+  const whereSql = `WHERE ${where.join(" AND ")}`;
 
   const result = await pool.query(
     `SELECT id, name, email, phone, purpose, status,
@@ -524,40 +580,21 @@ async function recordLedgerEntryImpl(
     timestamp: new Date().toISOString(),
   });
 
-  // Fetch previous hash (last inserted) to build chain for tamper resistance
-  let prevHash: string | null = null;
-  try {
-    const prevResult = await queryable.query(
-      `SELECT hash FROM audit_ledger WHERE visitor_id = $1 ORDER BY created_at DESC LIMIT 1`,
-      [visitor.id]
-    );
-    prevHash = prevResult.rows[0]?.hash ?? null;
-  } catch {
-    // Ignore; table may not exist yet or query fails
-  }
+  const prevResult = await queryable.query(
+    `SELECT hash FROM audit_ledger WHERE visitor_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [visitor.id]
+  );
+  const prevHash: string | null = prevResult.rows[0]?.hash ?? null;
 
-  const chainPayload = JSON.stringify({ prevHash, current: payload });
-  const hash = createHash("sha256").update(chainPayload).digest("hex");
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ prevHash, current: payload }))
+    .digest("hex");
 
-  // Attempt to insert with prev_hash column first; fallback if column missing
-  try {
-    await queryable.query(
-      `INSERT INTO audit_ledger (visitor_id, hash, prev_hash)
-       VALUES ($1, $2, $3)`,
-      [visitor.id, hash, prevHash]
-    );
-  } catch {
-    await queryable.query(
-      `INSERT INTO audit_ledger (visitor_id, hash)
-       VALUES ($1, $2)`,
-      [visitor.id, hash]
-    );
-  }
-}
-
-/** Record a ledger entry using the shared pool */
-async function recordLedgerEntry(visitor: Visitor, event: LedgerEvent): Promise<void> {
-  return recordLedgerEntryImpl(pool, visitor, event);
+  await queryable.query(
+    `INSERT INTO audit_ledger (visitor_id, hash, prev_hash, event, payload)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [visitor.id, hash, prevHash, event, payload]
+  );
 }
 
 /** Record a ledger entry using a specific transaction client */

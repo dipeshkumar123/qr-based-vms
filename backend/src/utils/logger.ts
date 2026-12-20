@@ -8,6 +8,7 @@ export const logger = pino({
     paths: [
       "req.headers.authorization",
       "req.headers['x-admin-key']",
+      "req.headers['x-service-key']",
       "req.headers.cookie",
       "password",
       "key",

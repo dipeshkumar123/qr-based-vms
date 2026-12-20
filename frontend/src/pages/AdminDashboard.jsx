@@ -2,7 +2,7 @@ import { useEffect, useState, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useAuthStore } from '../store/authStore';
-import apiClient from '../lib/api';
+import apiClient, { getErrorMessage } from '../lib/api';
 import Modal from '../components/Modal';
 import QRScanner from '../components/QRScanner';
 import BiometricVerification from '../components/BiometricVerification';
@@ -122,6 +122,7 @@ export default function AdminDashboard() {
   const [ledgerPage, setLedgerPage] = useState(1);
   const [ledgerLimit, setLedgerLimit] = useState(50);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [activeTab, setActiveTab] = useState('visitors');
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -159,28 +160,14 @@ export default function AdminDashboard() {
 
   const fetchData = async () => {
     try {
+      setLoadError('');
       const [visitorsRes, ledgerRes, statsRes] = await Promise.all([
         apiClient.get('/api/visitors', { params: { page, limit, query: debouncedSearch || undefined } }),
         apiClient.get('/api/ledger', { params: { page: ledgerPage, limit: ledgerLimit } }),
         apiClient.get('/api/visitors/stats')
       ]);
 
-      const visitorsWithBiometric = await Promise.all(
-        (visitorsRes.data.items || []).map(async (visitor) => {
-          if (visitor.biometricEnrolled) return visitor;
-          try {
-            const infoRes = await apiClient.get(`/api/biometric/info/${visitor.id}`);
-            return {
-              ...visitor,
-              biometricEnrolled: Boolean(infoRes.data?.has_encoding),
-            };
-          } catch {
-            return visitor;
-          }
-        })
-      );
-
-      setVisitors(visitorsWithBiometric);
+      setVisitors(visitorsRes.data.items || []);
       setVisitorsTotal(visitorsRes.data.total || 0);
       setLedger(ledgerRes.data.items || []);
       setLedgerTotal(ledgerRes.data.total || 0);
@@ -190,7 +177,9 @@ export default function AdminDashboard() {
       if (error.response?.status === 401) {
         logout();
         navigate('/admin/login');
+        return;
       }
+      setLoadError(getErrorMessage(error, 'Failed to load dashboard data.'));
     } finally {
       setLoading(false);
     }
@@ -361,6 +350,12 @@ export default function AdminDashboard() {
               </div>
             </div>
           </div>
+
+          {loadError && (
+            <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm">
+              {loadError}
+            </div>
+          )}
 
           {/* Scan / Verification Toasts */}
           <AnimatePresence>
@@ -681,6 +676,7 @@ export default function AdminDashboard() {
                           <thead>
                             <tr className="bg-gray-50 border-b border-gray-200">
                               <th className="text-left py-4 px-4 font-semibold text-gray-700">Visitor ID</th>
+                              <th className="text-left py-4 px-4 font-semibold text-gray-700">Event</th>
                               <th className="text-left py-4 px-4 font-semibold text-gray-700">Hash</th>
                               <th className="text-left py-4 px-4 font-semibold text-gray-700">Timestamp</th>
                             </tr>
@@ -689,6 +685,7 @@ export default function AdminDashboard() {
                             {ledger.map((entry, idx) => (
                               <tr key={idx} className="border-b border-gray-100 hover:bg-blue-50 transition">
                                 <td className="py-4 px-4 font-semibold text-gray-900">{entry.visitorId}</td>
+                                <td className="py-4 px-4 text-gray-700 text-sm capitalize">{(entry.event || 'legacy').replace('_', ' ')}</td>
                                 <td className="py-4 px-4 font-mono text-xs text-gray-600 bg-gray-50 rounded px-2 py-1 inline-block">{entry.hash.substring(0, 16)}...</td>
                                 <td className="py-4 px-4 text-gray-600 text-sm">{new Date(entry.createdAt).toLocaleString()}</td>
                               </tr>
@@ -702,6 +699,8 @@ export default function AdminDashboard() {
                           <div key={idx} className="rounded-xl border border-gray-100 p-4 bg-white shadow-sm">
                             <p className="text-sm text-gray-500 mb-1">Visitor ID</p>
                             <p className="font-semibold text-gray-900 mb-2">{entry.visitorId}</p>
+                            <p className="text-sm text-gray-500 mb-1">Event</p>
+                            <p className="text-gray-700 capitalize mb-2">{(entry.event || 'legacy').replace('_', ' ')}</p>
                             <p className="text-sm text-gray-500 mb-1">Hash</p>
                             <p className="font-mono text-xs text-gray-600 bg-gray-50 rounded px-2 py-1 break-all mb-2">{entry.hash}</p>
                             <p className="text-sm text-gray-500 mb-1">Timestamp</p>
@@ -768,7 +767,7 @@ export default function AdminDashboard() {
       <ConfirmDialog
         open={confirmDelete.open}
         title="Delete Visitor"
-        message={`Are you sure you want to delete "${confirmDelete.name}"? This action cannot be undone.`}
+        message={`Remove "${confirmDelete.name}" from the active visitor list? The audit trail is preserved.`}
         onConfirm={() => handleDelete(confirmDelete.id)}
         onCancel={() => setConfirmDelete({ open: false, id: null, name: '' })}
       />

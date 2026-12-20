@@ -70,14 +70,14 @@ SECURE_COOKIES=true
 
 ## Step 3: Run Database Migrations
 
-After backend deploys, run migrations:
+After backend deploys, run migrations with an admin request:
 
-1. Go to backend service in Render Dashboard
-2. Click **"Shell"** tab
-3. Run:
 ```bash
-npm run migrate
+curl -X POST https://ii-vms-backend.onrender.com/migrate \
+  -H "x-admin-key: $ADMIN_API_KEY"
 ```
+
+On a paid plan you can also run `npm run migrate` in the Render Shell. The `/migrate` endpoint is admin-only and safe to run again.
 
 ---
 
@@ -95,7 +95,7 @@ npm run migrate
 
 ```
 PORT=8000
-STORAGE_DIR=/var/data
+STORAGE_DIR=/tmp/ii_vms_photos
 FACE_MATCH_TOLERANCE=0.6
 CONFIDENCE_THRESHOLD=0.70
 BIOMETRIC_VERIFY_MAX_CONCURRENCY=4
@@ -136,21 +136,22 @@ ANALYTICS_PORT=8001
 
 ## Step 6: Update Backend CORS
 
-After all services deploy, update backend environment:
-- `CORS_ORIGIN`: Add `https://ii-vms-backend.onrender.com`
-- `BIOMETRIC_SERVICE_URL`: Set to deployed biometrics URL
-- `ANALYTICS_SERVICE_URL`: Set to deployed analytics URL
+After all services deploy, check the backend environment:
+- `CORS_ORIGIN`: Set to the Vercel frontend URL, for example `https://qr-based-vms-frontend.vercel.app`
+- `PUBLIC_BASE_URL`: Set to the same frontend URL so upload links use the Vercel proxy
+- `BIOMETRIC_SERVICE_URL`: Set to the deployed biometrics URL
+- `ANALYTICS_SERVICE_URL`: Set to the deployed analytics URL
 
 ---
 
 ## Step 7: Deploy Frontend to Vercel
 
-1. The `frontend/vercel.json` is pre-configured to point to Render backend
+1. The `frontend/vercel.json` is pre-configured to proxy `/api`, `/uploads`, `/health`, and `/ready` to the Render backend
 2. Push to GitHub
 3. In Vercel Dashboard:
    - Import repository
    - Root Directory: `frontend`
-   - Add env: `VITE_API_BASE_URL=https://ii-vms-backend.onrender.com`
+   - Leave `VITE_API_BASE_URL` unset so the app uses its same-origin proxy and first-party admin cookie
    - Deploy
 
 ---
@@ -196,7 +197,7 @@ After all services deploy, update backend environment:
 ### Vercel Frontend
 | Variable | Value |
 |----------|-------|
-| `VITE_API_BASE_URL` | `https://ii-vms-backend.onrender.com` |
+| `VITE_API_BASE_URL` | Leave empty (same-origin Vercel proxy) |
 
 ---
 

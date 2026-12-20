@@ -1,7 +1,7 @@
 import { useRef, useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 
-export default function PhotoCapture({ onPhotoCaptured, onClose }) {
+export default function PhotoCapture({ onPhotoCaptured }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
@@ -24,24 +24,15 @@ export default function PhotoCapture({ onPhotoCaptured, onClose }) {
         setCameraError('Unable to start video playback. ' + err.message);
       });
       
-      console.log('Camera activated - stream playing');
     }
   }, [cameraActive]);
-
-  // Cleanup camera on unmount
-  useEffect(() => {
-    return () => {
-      stopCamera();
-    };
-  }, []);
 
   const startCamera = async () => {
     try {
       setCameraError('');
       // Stop any existing streams first
       stopCamera();
-      
-      console.log('Starting camera...');
+
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { 
           facingMode: 'user', 
@@ -49,9 +40,7 @@ export default function PhotoCapture({ onPhotoCaptured, onClose }) {
           height: { ideal: 720 } 
         }
       });
-      
-      console.log('Camera stream obtained, tracks:', stream.getTracks().length);
-      
+
       // Store stream and set UI state
       streamRef.current = stream;
       setCameraActive(true);
@@ -72,20 +61,26 @@ export default function PhotoCapture({ onPhotoCaptured, onClose }) {
   const stopCamera = () => {
     if (streamRef.current) {
       const tracks = streamRef.current.getTracks();
-      console.log('Stopping camera - tracks to stop:', tracks.length);
-      tracks.forEach(track => {
-        track.stop();
-        console.log('Camera track stopped:', track.label);
-      });
+      tracks.forEach(track => track.stop());
       streamRef.current = null;
     }
-    
+
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
-    
+
     setCameraActive(false);
   };
+
+  // Cleanup camera on unmount
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
+      }
+    };
+  }, []);
 
   const capturePhoto = () => {
     try {

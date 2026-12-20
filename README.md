@@ -52,7 +52,7 @@ The system is composed of four services that communicate over HTTP:
 - **ESM compatibility**: The backend uses Node.js ESM (`"type": "module"`) with TypeScript. The health check uses dynamic `import()` instead of `require()`.
 - **Non-root security**: All Docker containers run as non-root users. File permissions for upload directories are explicitly set with `chown`.
 - **Database migrations on Render free tier**: Render's free tier has no shell access, so a `/migrate` HTTP endpoint was added to run schema migrations via the API.
-- **Service-to-service auth**: The biometric and analytics services authenticate to the backend using a shared `SERVICE_API_KEY` sent as the `x-admin-key` header.
+- **Service-to-service auth**: The backend sends `SERVICE_API_KEY` as the `x-service-key` header when it calls the biometric and analytics services. The biometric service uses the same header when it posts analytics events back to the backend.
 
 ## Running Locally
 
@@ -189,10 +189,10 @@ To deploy:
 1. In Vercel Dashboard, click **"Add New Project"**
 2. Import your GitHub repository
 3. Set **Root Directory** to `frontend`
-4. Add environment variable: `VITE_API_BASE_URL=https://your-backend.onrender.com`
+4. Keep `VITE_API_BASE_URL` unset so the frontend uses its own origin and the Vercel proxy. This keeps the admin cookie first-party.
 5. Deploy
 
-The `frontend/vercel.json` file configures rewrites so that `/api/*` and `/uploads/*` requests are proxied to the Render backend.
+The `frontend/vercel.json` file configures rewrites so that `/api/*`, `/uploads/*`, `/health`, and `/ready` requests are proxied to the Render backend.
 
 ## Environment Variables
 
@@ -203,6 +203,7 @@ The `frontend/vercel.json` file configures rewrites so that `/api/*` and `/uploa
 | `DATABASE_URL` | Yes | PostgreSQL connection string |
 | `ADMIN_API_KEY` | Yes | API key for admin authentication |
 | `ADMIN_JWT_SECRET` | Yes | Secret for signing JWT tokens |
+| `SERVICE_API_KEY` | Yes | Shared key for backend-to-biometric/analytics calls |
 | `PORT` | No | Server port (default: 4000) |
 | `CORS_ORIGIN` | No | Comma-separated allowed origins |
 | `BIOMETRIC_SERVICE_URL` | No | Biometric service URL (default: http://localhost:8000) |
@@ -214,7 +215,7 @@ The `frontend/vercel.json` file configures rewrites so that `/api/*` and `/uploa
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `VITE_API_BASE_URL` | No | Backend API URL (default: empty, uses relative proxy) |
+| `VITE_API_BASE_URL` | No | Leave empty to use the same-origin Vercel proxy (recommended) |
 
 ## API Overview
 
@@ -228,13 +229,14 @@ All API endpoints are prefixed with `/api`. Admin endpoints require either:
 | `/api/visitors` | GET | Yes | List all visitors |
 | `/api/visitors/:token/check-in` | POST | Yes | Check in a visitor |
 | `/api/visitors/:token/check-out` | POST | Yes | Check out a visitor |
-| `/api/biometric/capture` | POST | No | Capture face encoding |
-| `/api/biometric/verify` | POST | No | Verify face against stored encoding |
-| `/api/analytics/dashboard` | GET | Yes | Get analytics dashboard data |
+| `/api/biometric/capture` | POST | Yes | Capture face encoding |
+| `/api/biometric/verify` | POST | Yes | Verify face against stored encoding |
+| `/api/biometric/info/:visitor_id` | GET | Yes | Check enrollment status |
+| `/api/analytics/report` | GET | Yes | Get analytics report data |
 | `/api/admin/login` | POST | No | Admin login |
 | `/api/ledger` | GET | Yes | View audit ledger |
 | `/health` | GET | No | Health check |
-| `/migrate` | GET | No | Run database migrations |
+| `/migrate` | POST | Yes | Run database migrations |
 
 ## License
 

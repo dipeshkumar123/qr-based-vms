@@ -17,11 +17,17 @@ import {
 } from "../services/visitorService.js";
 
 const createVisitorSchema = z.object({
-  name: z.string().min(2),
-  email: z.string().email(),
-  phone: z.string().min(10),
-  purpose: z.string().min(3),
+  name: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(254),
+  phone: z.string().trim().min(10).max(30),
+  purpose: z.string().trim().min(3).max(500),
 });
+
+const QR_TOKEN_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
+
+function isValidQrToken(token: string | undefined): token is string {
+  return Boolean(token && QR_TOKEN_PATTERN.test(token));
+}
 
 export async function handleCreateVisitor(req: Request, res: Response, next: NextFunction) {
   try {
@@ -36,7 +42,7 @@ export async function handleCreateVisitor(req: Request, res: Response, next: Nex
 const listVisitorsQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
-  query: z.string().optional(),
+  query: z.string().max(100).optional(),
   status: z.enum(["registered", "checked_in", "checked_out", "all"]).optional(),
 });
 
@@ -53,8 +59,8 @@ export async function handleListVisitors(req: Request, res: Response, next: Next
 export async function handleCheckIn(req: Request, res: Response, next: NextFunction) {
   try {
     const { token } = req.params;
-    if (!token) {
-      return res.status(400).json({ message: "QR token is required" });
+    if (!isValidQrToken(token)) {
+      return res.status(400).json({ message: "Valid QR token is required" });
     }
 
     const visitor = await checkInVisitor(token);
@@ -71,8 +77,8 @@ export async function handleCheckIn(req: Request, res: Response, next: NextFunct
 export async function handleCheckOut(req: Request, res: Response, next: NextFunction) {
   try {
     const { token } = req.params;
-    if (!token) {
-      return res.status(400).json({ message: "QR token is required" });
+    if (!isValidQrToken(token)) {
+      return res.status(400).json({ message: "Valid QR token is required" });
     }
 
     const visitor = await checkOutVisitor(token);
@@ -89,8 +95,8 @@ export async function handleCheckOut(req: Request, res: Response, next: NextFunc
 export async function handleFindVisitor(req: Request, res: Response, next: NextFunction) {
   try {
     const { token } = req.params;
-    if (!token) {
-      return res.status(400).json({ message: "QR token is required" });
+    if (!isValidQrToken(token)) {
+      return res.status(400).json({ message: "Valid QR token is required" });
     }
 
     const visitor = await findVisitorByQrToken(token);
@@ -139,10 +145,10 @@ export async function handleGetVisitorById(req: Request, res: Response, next: Ne
 }
 
 const updateVisitorSchema = z.object({
-  name: z.string().min(2).optional(),
-  email: z.string().email().optional(),
-  phone: z.string().min(10).optional(),
-  purpose: z.string().min(3).optional(),
+  name: z.string().trim().min(2).max(120).optional(),
+  email: z.string().trim().email().max(254).optional(),
+  phone: z.string().trim().min(10).max(30).optional(),
+  purpose: z.string().trim().min(3).max(500).optional(),
 }).refine((data) => Object.keys(data).length > 0, {
   message: "At least one field must be provided for update",
 });

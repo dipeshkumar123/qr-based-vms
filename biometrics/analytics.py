@@ -32,12 +32,12 @@ logger = logging.getLogger("analytics-engine")
 _DATABASE_URL = os.getenv("DATABASE_URL", "")
 if _DATABASE_URL:
     # postgresql://user:password@host:port/dbname
-    from urllib.parse import urlparse
+    from urllib.parse import urlparse, unquote
     _parsed = urlparse(_DATABASE_URL)
     DB_HOST = _parsed.hostname or "localhost"
     DB_PORT = str(_parsed.port or 5432)
-    DB_USER = _parsed.username or "postgres"
-    DB_PASSWORD = _parsed.password or "postgres"
+    DB_USER = unquote(_parsed.username or "postgres")
+    DB_PASSWORD = unquote(_parsed.password or "postgres")
     DB_NAME = _parsed.path.lstrip("/") if _parsed.path else "ii_vms"
 else:
     DB_HOST = os.getenv("POSTGRES_HOST", "localhost")
@@ -159,7 +159,8 @@ class AnalyticsEngine:
                 visitors.status,
                 CASE WHEN visitors.checked_in_at IS NOT NULL THEN 1 ELSE 0 END as has_checked_in
             FROM visitors
-            WHERE visitors.created_at >= NOW() - make_interval(days => %s)
+            WHERE visitors.deleted_at IS NULL
+              AND visitors.created_at >= NOW() - make_interval(days => %s)
             ORDER BY visitors.created_at DESC
             """
             df = self._query_df(query, (days,))
@@ -255,10 +256,11 @@ class AnalyticsEngine:
             limit = min(max(limit, 1), 100)
             min_visits = max(min_visits, 1)
 
+            # Group by email so a returning visitor with a new registration row is still counted.
             query = """
             SELECT
-                v.id as visitor_id,
-                v.name,
+                MIN(v.id) as visitor_id,
+                MAX(v.name) as name,
                 v.email,
                 COUNT(ae.*) as visit_count,
                 MAX(ae.created_at) as last_visit,
@@ -269,9 +271,11 @@ class AnalyticsEngine:
                 ) as days_as_visitor
             FROM visitors v
             JOIN analytics_events ae
-              ON (ae.payload->>'visitor_id')::int = v.id
-             AND ae.name = 'visitor_check_in'
-            GROUP BY v.id, v.name, v.email
+              ON ae.name = 'visitor_check_in'
+             AND ae.payload->>'visitor_id' ~ '^[0-9]+$'
+             AND (ae.payload->>'visitor_id')::int = v.id
+            WHERE v.deleted_at IS NULL
+            GROUP BY v.email
             HAVING COUNT(ae.*) >= %s
             ORDER BY visit_count DESC
             LIMIT %s
@@ -314,17 +318,20 @@ class AnalyticsEngine:
             anomaly_threshold = max(0.01, min(anomaly_threshold, 0.5))
 
             query = """
-            SELECT 
+            SELECT
                 v.id,
                 v.name,
                 v.email,
-                COUNT(*) as visit_count,
+                COUNT(CASE WHEN ae.name = 'visitor_check_in' THEN 1 END) as visit_count,
                 EXTRACT(EPOCH FROM MAX(v.checked_in_at) - MIN(v.created_at)) / 86400 as days_span,
                 COUNT(CASE WHEN ae.name = 'visitor_face_verify_failed' THEN 1 END) as failed_verifications,
                 COUNT(CASE WHEN ae.name = 'visitor_face_captured' THEN 1 END) as biometric_enrollments
             FROM visitors v
-            LEFT JOIN analytics_events ae ON ae.payload->>'visitor_id' = v.id::text
+            LEFT JOIN analytics_events ae
+              ON ae.payload->>'visitor_id' ~ '^[0-9]+$'
+             AND (ae.payload->>'visitor_id')::int = v.id
             WHERE v.checked_in_at IS NOT NULL
+              AND v.deleted_at IS NULL
             GROUP BY v.id, v.name, v.email
             """
             data = self._query_dicts(query, ())
@@ -342,7 +349,7 @@ class AnalyticsEngine:
             visitor_info = []
             for row in data:
                 days_span = float(row["days_span"] or 1)
-                visit_count = int(row["visit_count"])
+                visit_count = max(int(row["visit_count"]), 1)
                 failed = int(row["failed_verifications"])
                 visit_frequency = visit_count / max(days_span, 1)
                 failed_ratio = failed / max(visit_count, 1)
@@ -432,7 +439,7 @@ class AnalyticsEngine:
         """Get count of visitors by status (registered, checked_in, checked_out)."""
         try:
             results = self._query_dicts(
-                "SELECT status, COUNT(*) as count FROM visitors GROUP BY status", ()
+                "SELECT status, COUNT(*) as count FROM visitors WHERE deleted_at IS NULL GROUP BY status", ()
             )
             return {r["status"]: int(r["count"]) for r in results}
         except Exception as e:

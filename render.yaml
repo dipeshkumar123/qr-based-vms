@@ -24,7 +24,9 @@ services:
       - key: PORT
         value: 4000
       - key: CORS_ORIGIN
-        sync: false
+        value: https://qr-based-vms-frontend.vercel.app
+      - key: PUBLIC_BASE_URL
+        value: https://qr-based-vms-frontend.vercel.app
       - key: ADMIN_API_KEY
         generateValue: true
       - key: ADMIN_JWT_SECRET
@@ -52,12 +54,12 @@ services:
     envVars:
       - key: PORT
         value: 8000
+      # Free Render services have no persistent disk. /tmp is writable.
+      # Add a paid persistent disk and change this path to keep data across restarts.
       - key: STORAGE_DIR
-        value: /var/data
+        value: /tmp/ii_vms_photos
       - key: FACE_MATCH_TOLERANCE
         value: "0.6"
-      - key: CONFIDENCE_THRESHOLD
-        value: "0.70"
       - key: BACKEND_URL
         value: https://ii-vms-backend.onrender.com
       - key: SERVICE_API_KEY

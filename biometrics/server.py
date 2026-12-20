@@ -41,12 +41,11 @@ FACE_ENCODING_DIR.mkdir(exist_ok=True)
 PHOTO_DIR = STORAGE_DIR / "photos"
 PHOTO_DIR.mkdir(exist_ok=True)
 
-# Tolerance for face matching (lower = stricter matching)
+# Distance threshold for face matching (lower = stricter matching)
 FACE_MATCH_TOLERANCE = float(os.getenv("FACE_MATCH_TOLERANCE", "0.6"))
-CONFIDENCE_THRESHOLD = float(os.getenv("CONFIDENCE_THRESHOLD", "0.70"))
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:4000")
 
-# Service-to-service API key (must match the backend ADMIN_API_KEY)
+# Service-to-service API key (must match backend SERVICE_API_KEY)
 SERVICE_API_KEY = os.getenv("SERVICE_API_KEY", "")
 
 # Max photo size in bytes (10 MB base64 ≈ 13.3M chars)
@@ -64,11 +63,10 @@ async def lifespan(app: FastAPI):
     logger.info("Biometric service starting")
     logger.info("Storage directory: %s", STORAGE_DIR)
     logger.info("Face match tolerance: %.2f", FACE_MATCH_TOLERANCE)
-    logger.info("Confidence threshold: %.2f", CONFIDENCE_THRESHOLD)
     logger.info("Backend URL: %s", BACKEND_URL)
     logger.info(
         "Service API key: %s",
-        "configured" if SERVICE_API_KEY else "NOT SET (backend notifications will fail)",
+        "configured" if SERVICE_API_KEY else "NOT SET (backend requests will fail)",
     )
     yield
     logger.info("Biometric service shutting down")
@@ -80,10 +78,10 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS
+# CORS (the backend calls this service server-to-server, so keep this narrow)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("CORS_ORIGINS", "*").split(","),
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -93,12 +91,12 @@ app.add_middleware(
 # ── Auth dependency ─────────────────────────────────────────────────
 async def verify_service_key(x_service_key: Optional[str] = Header(None)):
     """
-    Optional service-to-service authentication.
-    When SERVICE_API_KEY is set, all mutating endpoints require
-    the matching header.  Read-only endpoints (health, info) are open.
+    Service-to-service authentication.
+    When SERVICE_API_KEY is set, all mutating endpoints require the matching header.
+    Read-only endpoints (health, info) are open on the internal service.
     """
     if not SERVICE_API_KEY:
-        return  # auth disabled
+        return
     if x_service_key != SERVICE_API_KEY:
         raise HTTPException(status_code=401, detail="Invalid or missing service key")
 
@@ -177,7 +175,6 @@ def extract_face_encoding(image: Image.Image) -> Optional[np.ndarray]:
             return None
         if len(face_locations) > 1:
             logger.info("Multiple faces detected (%d), using largest", len(face_locations))
-            # Pick the face with the largest bounding box area
             areas = [
                 (bottom - top) * (right - left)
                 for top, right, bottom, left in face_locations
@@ -199,12 +196,12 @@ def compare_face_encodings(
     Compare two face encodings.
 
     Returns:
-        (confidence, distance) where confidence is 0..1 (1 = identical).
+        (confidence, distance) where confidence is 0..1 (1 = identical)
+        and distance is the Euclidean distance between encodings.
     """
     try:
         distance = float(np.linalg.norm(encoding1 - encoding2))
-        # Normalise: face_recognition distances are typically 0..1.2
-        # We map [0, 2*tolerance] → [1, 0] linearly, clamped.
+        # Map [0, 2*tolerance] -> [1, 0] linearly, clamped.
         confidence = max(0.0, min(1.0, 1.0 - (distance / (2 * tolerance))))
         return confidence, distance
     except Exception as e:
@@ -261,7 +258,7 @@ async def notify_backend(event: str, data: dict):
     """
     headers: dict = {"Content-Type": "application/json"}
     if SERVICE_API_KEY:
-        headers["x-admin-key"] = SERVICE_API_KEY
+        headers["x-service-key"] = SERVICE_API_KEY
 
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -395,12 +392,11 @@ async def verify_photo(
             message="No face detected in verification photo",
         )
 
-    confidence, distance = compare_face_encodings(
-        stored_encoding, new_encoding, request.match_threshold
-    )
-    is_match = confidence >= CONFIDENCE_THRESHOLD
+    tolerance = request.match_threshold if request.match_threshold is not None else FACE_MATCH_TOLERANCE
+    confidence, distance = compare_face_encodings(stored_encoding, new_encoding, tolerance)
+    # Match decision uses the same distance threshold that drives confidence.
+    is_match = distance <= tolerance
 
-    # Save verification photo (timestamped — no overwrites)
     save_photo(
         request.visitor_id,
         image,
@@ -467,7 +463,6 @@ async def batch_verify(
     POST /batch-verify (multipart form)
     Fields: visitor_id, stored_photo, verify_photo
     """
-    # Validate file types
     for f in (stored_photo, verify_photo_file):
         if f.content_type and f.content_type not in ALLOWED_MIME_TYPES:
             raise HTTPException(
@@ -498,8 +493,8 @@ async def batch_verify(
                 content={"success": False, "message": "No face detected in verification photo"},
             )
 
-        confidence, distance = compare_face_encodings(stored_enc, verify_enc)
-        is_match = confidence >= CONFIDENCE_THRESHOLD
+        confidence, distance = compare_face_encodings(stored_enc, verify_enc, FACE_MATCH_TOLERANCE)
+        is_match = distance <= FACE_MATCH_TOLERANCE
 
         return {
             "success": True,
@@ -560,7 +555,6 @@ async def delete_encoding(
 async def service_stats():
     """
     Service statistics — encoding count, storage usage, etc.
-    Useful for monitoring dashboards.
     """
     encoding_files = list(FACE_ENCODING_DIR.glob("*.npy"))
     photo_files = list(PHOTO_DIR.glob("*.jpg"))

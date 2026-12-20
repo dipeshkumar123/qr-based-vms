@@ -18,8 +18,8 @@ const BIOMETRIC_TIMEOUT_MS = 30_000;
 
 // Rate limit on verification endpoint (brute-force protection)
 const verifyLimiter = rateLimit({
-  windowMs: 5 * 60_000,    // 5 minutes
-  max: 20,                  // 20 attempts per window
+  windowMs: 5 * 60_000,
+  max: 20,
   message: { message: "Too many verification attempts, please try again later" },
   standardHeaders: true,
   legacyHeaders: false,
@@ -27,14 +27,13 @@ const verifyLimiter = rateLimit({
 
 // Public capture limiter (registration flow)
 const captureLimiter = rateLimit({
-  windowMs: 10 * 60_000, // 10 minutes
+  windowMs: 10 * 60_000,
   max: 40,
   message: { message: "Too many capture attempts, please try again later" },
   standardHeaders: true,
   legacyHeaders: false,
 });
 
-// Validation schemas — photo_base64 now has max length (10MB base64 ≈ 13.3M chars)
 const capturePhotoSchema = z.object({
   visitor_id: z.number().int().positive(),
   photo_base64: z.string().min(100).max(15_000_000),
@@ -46,7 +45,6 @@ const verifyPhotoSchema = z.object({
   match_threshold: z.number().min(0).max(1).optional(),
 });
 
-// Helper to call biometric service with timeout
 async function callBiometricService(
   endpoint: string,
   method: "GET" | "POST" | "DELETE" = "POST",
@@ -57,9 +55,14 @@ async function callBiometricService(
 
   try {
     const url = `${BIOMETRIC_SERVICE_URL}${endpoint}`;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (servicesConfig.serviceApiKey) {
+      headers["x-service-key"] = servicesConfig.serviceApiKey;
+    }
+
     const options: any = {
       method,
-      headers: { "Content-Type": "application/json" },
+      headers,
       signal: controller.signal,
     };
 
@@ -72,7 +75,14 @@ async function callBiometricService(
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new HttpError(response.status, `Biometric service error: ${errorText}`);
+      logger.warn(
+        { status: response.status, endpoint, errorText: errorText.slice(0, 300) },
+        "Biometric service returned an error"
+      );
+      throw new HttpError(
+        response.status === 401 ? 502 : response.status,
+        "Biometric service request failed"
+      );
     }
 
     return await response.json();
@@ -82,7 +92,17 @@ async function callBiometricService(
     if (error.name === "AbortError") {
       throw new HttpError(504, "Biometric service timed out");
     }
-    throw new HttpError(503, `Biometric service unavailable: ${error.message}`);
+    throw new HttpError(503, "Biometric service unavailable");
+  }
+}
+
+async function ensureVisitorExists(visitorId: number): Promise<void> {
+  const result = await pool.query(
+    "SELECT id FROM visitors WHERE id = $1 AND deleted_at IS NULL",
+    [visitorId]
+  );
+  if (result.rows.length === 0) {
+    throw new HttpError(404, "Visitor not found");
   }
 }
 
@@ -97,10 +117,12 @@ router.get("/health", asyncHandler(async (_req: Request, res: Response) => {
 
 /**
  * POST /api/biometric/capture
- * Capture and store visitor face encoding
+ * Capture and store visitor face encoding (admin only)
  */
-router.post("/capture", captureLimiter, asyncHandler(async (req: Request, res: Response) => {
+router.post("/capture", captureLimiter, requireAdmin, asyncHandler(async (req: Request, res: Response) => {
   const { visitor_id, photo_base64 } = capturePhotoSchema.parse(req.body);
+  await ensureVisitorExists(visitor_id);
+
   const result = await callBiometricService("/capture", "POST", {
     visitor_id,
     photo_base64,
@@ -124,12 +146,14 @@ router.post("/capture", captureLimiter, asyncHandler(async (req: Request, res: R
 
 /**
  * POST /api/biometric/verify
- * Verify if photo matches stored encoding
+ * Verify if photo matches stored encoding (admin only)
  */
-router.post("/verify", verifyLimiter, asyncHandler(async (req: Request, res: Response) => {
+router.post("/verify", verifyLimiter, requireAdmin, asyncHandler(async (req: Request, res: Response) => {
   const { visitor_id, photo_base64, match_threshold } = verifyPhotoSchema.parse(
     req.body
   );
+  await ensureVisitorExists(visitor_id);
+
   const result = await callBiometricService("/verify", "POST", {
     visitor_id,
     photo_base64,
@@ -149,13 +173,11 @@ router.post("/verify", verifyLimiter, asyncHandler(async (req: Request, res: Res
        SET biometric_verified = TRUE,
            biometric_verified_at = NOW(),
            updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1 AND deleted_at IS NULL`,
       [visitor_id]
     );
   }
 
-  // Persist verification attempts for dashboard/state and audit trail.
-  // Support both snake_case and camelCase schemas in older databases.
   const match = Boolean(result?.is_match);
   const confidence = Number(result?.confidence_score ?? 0);
   const reason = result?.message ?? null;
@@ -165,25 +187,16 @@ router.post("/verify", verifyLimiter, asyncHandler(async (req: Request, res: Res
        VALUES ($1, $2, $3, $4)`,
       [visitor_id, match, confidence, reason]
     );
-  } catch {
-    try {
-      await pool.query(
-        `INSERT INTO verification_logs ("visitorId", "isMatch", "confidenceScore", reason)
-         VALUES ($1, $2, $3, $4)`,
-        [visitor_id, match, confidence, reason]
-      );
-    } catch (e) {
-      logger.warn({ err: e, visitor_id }, "Failed to persist verification log entry");
-    }
+  } catch (e) {
+    logger.warn({ err: e, visitor_id }, "Failed to persist verification log entry");
   }
-  
-  // Send notification if verification failed (fix: result.is_match, not result.match)
+
   if (result.success && !result.is_match) {
     const visitorResult = await pool.query(
-      `SELECT name, email, phone FROM visitors WHERE id = $1`,
+      `SELECT name, email, phone FROM visitors WHERE id = $1 AND deleted_at IS NULL`,
       [visitor_id]
     );
-    
+
     if (visitorResult.rows.length > 0) {
       const visitor = visitorResult.rows[0];
       notifyFailedVerification({
@@ -191,23 +204,24 @@ router.post("/verify", verifyLimiter, asyncHandler(async (req: Request, res: Res
         email: visitor.email,
         phone: visitor.phone,
       }).catch((error) => {
-        logger.error({ err: error }, 'Failed to send verification failure notification');
+        logger.error({ err: error }, "Failed to send verification failure notification");
       });
     }
   }
-  
+
   res.json(result);
 }));
 
 /**
  * GET /api/biometric/info/:visitor_id
- * Check if visitor has stored face encoding
+ * Check if visitor has stored face encoding (admin only)
  */
-router.get("/info/:visitor_id", asyncHandler(async (req: Request, res: Response) => {
+router.get("/info/:visitor_id", requireAdmin, asyncHandler(async (req: Request, res: Response) => {
   const visitor_id = Number(req.params.visitor_id);
-  if (Number.isNaN(visitor_id)) {
+  if (!Number.isInteger(visitor_id) || visitor_id <= 0) {
     throw new HttpError(400, "Valid visitor_id required");
   }
+  await ensureVisitorExists(visitor_id);
   const result = await callBiometricService(`/info/${visitor_id}`, "GET");
   res.json(result);
 }));
@@ -221,10 +235,20 @@ router.delete(
   requireAdmin,
   asyncHandler(async (req: Request, res: Response) => {
     const visitor_id = Number(req.params.visitor_id);
-    if (Number.isNaN(visitor_id)) {
+    if (!Number.isInteger(visitor_id) || visitor_id <= 0) {
       throw new HttpError(400, "Valid visitor_id required");
     }
     const result = await callBiometricService(`/encoding/${visitor_id}`, "DELETE");
+
+    await pool.query(
+      `UPDATE visitors
+       SET biometric_verified = FALSE,
+           biometric_verified_at = NULL,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [visitor_id]
+    );
+
     res.json(result);
   })
 );

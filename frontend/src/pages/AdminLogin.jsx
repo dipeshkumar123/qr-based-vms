@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { useAuthStore } from '../store/authStore';
-import apiClient from '../lib/api';
+import apiClient, { getErrorMessage } from '../lib/api';
 
 export default function AdminLogin() {
   const navigate = useNavigate();
@@ -26,7 +26,10 @@ export default function AdminLogin() {
         setError('Invalid admin key. Please try again.');
       }
     } catch (err) {
-      setError('Invalid admin key. Please try again.');
+      const message = err?.response?.status === 401
+        ? 'Invalid admin key. Please try again.'
+        : getErrorMessage(err, 'Login failed. Please check the server and try again.');
+      setError(message);
     } finally {
       setLoading(false);
     }

@@ -34,7 +34,6 @@ export default function VisitorRegistration() {
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState('');
   const [qrToken, setQrToken] = useState('');
-  const [visitorData, setVisitorData] = useState(null);
   const [showPhotoCapture, setShowPhotoCapture] = useState(false);
   const [capturedPhoto, setCapturedPhoto] = useState('');
   const [biometricStatus, setBiometricStatus] = useState(''); // 'pending', 'enrolled', 'failed'
@@ -64,7 +63,6 @@ export default function VisitorRegistration() {
     try {
       const response = await apiClient.post('/api/visitors', formData);
       setQrToken(response.data.qrToken);
-      setVisitorData(response.data);
 
       // If photo was captured, enroll in biometric system
       if (capturedPhoto) {
@@ -72,15 +70,6 @@ export default function VisitorRegistration() {
       }
 
       setSuccess(true);
-
-      // Record analytics event
-      await apiClient.post('/api/analytics/events', {
-        name: 'visitor_registered',
-        payload: { 
-          email: formData.email,
-          biometric_enrolled: !!capturedPhoto
-        }
-      });
     } catch (err) {
       setError(err.response?.data?.message || 'Registration failed. Please try again.');
     } finally {
