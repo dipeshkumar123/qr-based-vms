@@ -48,7 +48,7 @@ The system is composed of four services that communicate over HTTP:
 
 ## Challenges Overcome
 
-- **Face recognition in Docker**: The `face_recognition` library requires dlib with compilation. The biometric Dockerfile installs build tools (cmake, openblas) to compile it inside the container.
+- **Face recognition in Docker**: The biometric Dockerfile uses a prebuilt `dlib-bin` wheel instead of compiling dlib, keeping image builds inside Render's 8 GB build memory limit.
 - **ESM compatibility**: The backend uses Node.js ESM (`"type": "module"`) with TypeScript. The health check uses dynamic `import()` instead of `require()`.
 - **Non-root security**: All Docker containers run as non-root users. File permissions for upload directories are explicitly set with `chown`.
 - **Database migrations on Render free tier**: Render's free tier has no shell access, so a `/migrate` HTTP endpoint was added to run schema migrations via the API.

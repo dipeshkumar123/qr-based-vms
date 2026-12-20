@@ -1,11 +1,12 @@
 FROM python:3.11-slim
 
-# Install build tools for dlib/face_recognition
+# Runtime libraries for the prebuilt dlib wheel and curl for health checks
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    cmake \
-    libopenblas-dev \
+    libopenblas0 \
+    libgomp1 \
     libxrender1 \
+    libxext6 \
+    libsm6 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
@@ -13,7 +14,8 @@ WORKDIR /app
 
 # Install only biometric service dependencies (trimmed)
 COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir --no-deps face-recognition==1.3.0
 
 # Copy only the deployed service
 COPY server.py /app/server.py
